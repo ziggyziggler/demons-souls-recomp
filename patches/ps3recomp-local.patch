@@ -5885,10 +5885,10 @@ index 5224eb38..00cdbff2 100644
  }
 diff --git a/libs/codec/sail_engine.c b/libs/codec/sail_engine.c
 new file mode 100644
-index 00000000..28a0efd0
+index 00000000..42db2880
 --- /dev/null
 +++ b/libs/codec/sail_engine.c
-@@ -0,0 +1,483 @@
+@@ -0,0 +1,495 @@
 +/*
 + * ps3recomp - host playback engine behind cellSail (Demon's Souls NOTES fix 71)
 + *
@@ -6299,6 +6299,17 @@ index 00000000..28a0efd0
 +    return 1;
 +}
 +
++/* Six channels are stored left, right, centre, left surround, right surround, bass. The title is told the usual order
++ * (sail_write_afmt, mask 0x3F: left, right, centre, bass, left surround, right surround). */
++static void sail_pcm_order(int16_t* pcm, size_t samples, int ch)
++{
++    if (ch != 6) return;
++    for (size_t i = 0; i + 6 <= samples; i += 6) {
++        const int16_t ls = pcm[i + 3], rs = pcm[i + 4], bass = pcm[i + 5];
++        pcm[i + 3] = bass; pcm[i + 4] = ls; pcm[i + 5] = rs;
++    }
++}
++
 +int sail_engine_pull_pcm(sail_engine* e, int16_t* out, int frames)
 +{
 +    const int ch = e ? e->mi.audio_channels : 0;
@@ -6317,6 +6328,7 @@ index 00000000..28a0efd0
 +    if (take < want && !(e->read_eof && !e->pcm_count)) e->underruns++;
 +    WakeAllConditionVariable(&e->cv);
 +    LeaveCriticalSection(&e->lk);
++    sail_pcm_order(out, take / 2, ch);
 +    if (take < want) memset((uint8_t*)out + take, 0, want - take);
 +    return (int)(take / ((size_t)ch * 2));
 +}
@@ -7077,6 +7089,61 @@ index 00000000..18962c7c
 +    printf("%s: %u tracks, %u of %u frames decoded, none read past the end\n",
 +           decoded == TRACKS * FRAMES ? "PASS" : "FAIL", TRACKS, decoded, TRACKS * FRAMES);
 +    return decoded != TRACKS * FRAMES;
++}
+diff --git a/libs/codec/tests/test_sail_pcm_order.c b/libs/codec/tests/test_sail_pcm_order.c
+new file mode 100644
+index 00000000..134a3a38
+--- /dev/null
++++ b/libs/codec/tests/test_sail_pcm_order.c
+@@ -0,0 +1,49 @@
++/* The 5.1 sound of a film (ds_advertise.pam) reaches the title in the order it is told: left, right, centre, bass,
++ * left surround, right surround. Stereo stays as it is. No film needed. From the ps3recomp root:
++ *   clang -std=gnu17 -D_GNU_SOURCE -w -I include -I . -I runtime libs/codec/tests/test_sail_pcm_order.c libs/codec/sail_mpegps.c
++ *      libs/codec/vdec_mf.c libs/codec/vdec_ffmpeg.c libs/codec/ffmpeg_runtime.c runtime/platform/win32_compat.c
++ *      -ffunction-sections -Wl,--gc-sections -lpthread -lm -ldl -o t && ./t
++ */
++#include "../sail_engine.c"
++#undef NDEBUG
++#include <assert.h>
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_coh_notify_write_ppu(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++
++static void put(sail_engine* e, int channels, int frames)   /* frame f, channel c as stored: 100 * f + c, big-endian */
++{
++    e->mi.audio_channels = channels; e->pcm_head = 0; e->pcm_count = (size_t)(channels * frames * 2);
++    for (int i = 0; i < channels * frames; i++) {
++        const int v = 100 * (i / channels) + i % channels;
++        e->pcm[2 * i] = (uint8_t)(v >> 8); e->pcm[2 * i + 1] = (uint8_t)v;
++    }
++}
++
++int main(void)
++{
++    static sail_engine e;
++    static uint8_t ring[4096];
++    int16_t out[6 * 8];
++    InitializeCriticalSection(&e.lk); InitializeConditionVariable(&e.cv);
++    e.pcm = ring; e.pcm_cap = sizeof ring; e.read_eof = 1;
++
++    static const int stored[6] = { 0, 1, 2, 5, 3, 4 };   /* which stored channel each of the title's is */
++    put(&e, 6, 6); memset(out, 0x55, sizeof out);
++    assert(sail_engine_pull_pcm(&e, out, 8) == 6);       /* two more than there are: silence */
++    for (int i = 0; i < 48; i++) assert(out[i] == (i < 36 ? 100 * (i / 6) + stored[i % 6] : 0));
++    put(&e, 2, 8);
++    assert(sail_engine_pull_pcm(&e, out, 8) == 8);
++    for (int i = 0; i < 16; i++) assert(out[i] == 100 * (i / 2) + i % 2);
++    printf("test_sail_pcm_order: ok\n");
++    return 0;
 +}
 diff --git a/libs/codec/tests/test_vdec_decode.c b/libs/codec/tests/test_vdec_decode.c
 index 2f781d1e..3caf58cc 100644

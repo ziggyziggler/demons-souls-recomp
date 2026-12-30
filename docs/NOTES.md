@@ -7951,3 +7951,8 @@ cellSpursTaskAttributeSetExitCodeContainer, sceNpBasicGetMatchingInvitationEntry
      - The ATRAC3plus bit reader loads 4 bytes at a time without a limit check. cellAtrac.c kept a streamed track in a malloc block of exactly the file's size, and Android puts large blocks right against a guard page, so the last frame could be read past the end.
      - Now 4096 zero bytes follow the file. The sound does not change. 9 of the disc's 587 longer tracks crashed before, none now (the author's run on a handheld, Android 13).
      - libs/codec/tests/test_atrac_track_end.c needs no game files.
+515. **The attract film's surround channels were in the wrong places (2026-12-30).**
+     - ds_advertise.pam is the only film of the US disc with six channels, the others are stereo (ds_oldtale.pam not looked at). They are stored left, right, centre, left surround, right surround, bass. cellSail tells the title mask 0x3F, which is left, right, centre, bass, left surround, right surround, and handed them over as stored.
+     - So the left surround went to the bass channel (heard on both sides), the right surround to the left and the bass to the right.
+     - How the stored order was found: over 140 s of the film the fourth and fifth stored channels go together (correlation 0.47), the fourth with the left (0.29) and the fifth with the right (0.29), and the sixth only with the centre.
+     - sail_engine_pull_pcm puts six channels in the title's order now; stereo is untouched. libs/codec/tests/test_sail_pcm_order.c needs no film.
