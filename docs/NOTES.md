@@ -7951,3 +7951,7 @@ cellSpursTaskAttributeSetExitCodeContainer, sceNpBasicGetMatchingInvitationEntry
      - The ATRAC3plus bit reader loads 4 bytes at a time without a limit check. cellAtrac.c kept a streamed track in a malloc block of exactly the file's size, and Android puts large blocks right against a guard page, so the last frame could be read past the end.
      - Now 4096 zero bytes follow the file. The sound does not change. 9 of the disc's 587 longer tracks crashed before, none now (the author's run on a handheld, Android 13).
      - libs/codec/tests/test_atrac_track_end.c needs no game files.
+513. **An audio port at volume 0 played at full volume (2026-12-30).**
+     - The mixer took a level of 0 for "never set" and used 1.0. The game does set 0: while it starts it calls cellAudioSetPortLevel with 0, 0.5, 1, 0, 0 and then fades up from there (0.001, 0.021, 0.042 ..), so what came at the zeros was at full volume.
+     - Now 0 is silence. A port starts at full volume, or at the level cellAudioPortOpen gives with CELL_AUDIO_PORTATTR_INITLEVEL (0x1000), which was not read.
+     - libs/audio/tests/test_audio_port_level.c, no game files: full, a quarter, silence, back, both ways to start. Fails before at the silence, passes now. All systems share this mixer; tried on Linux only.
