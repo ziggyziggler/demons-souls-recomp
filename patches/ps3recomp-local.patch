@@ -58084,6 +58084,195 @@ index 0000000..61fb02b
 +#endif
 +#endif /* !_WIN32 */
 +#endif /* PS3_VM_PAGEMAP_H */
+diff --git a/runtime/platform/linux_crash_report.h b/runtime/platform/linux_crash_report.h
+new file mode 100644
+index 00000000..eff18614
+--- /dev/null
++++ b/runtime/platform/linux_crash_report.h
+@@ -0,0 +1,106 @@
++/* linux_crash_report.h -- the last words of a game that dies on a bad access, for desktop Linux (Demon's Souls NOTES).
++ *
++ * Windows has ydkj_crash_filter (runtime/ppu/tests/boot_main.cpp). On Linux the process ended without a line, and a core
++ * file is often off or readable by root only. boot_main.cpp installs a filter that calls this, through win32_compat.c's
++ * dispatcher, once nobody could repair the fault; the process still ends by the same signal afterwards.
++ *
++ * It runs inside the signal handler, so: no allocation, no stdio stream and no lock (the thread may have died holding
++ * one), only snprintf into a buffer on the stack, open / read / write, and process_vm_readv for memory that may be bad:
++ * that one fails where a plain read would fault again. A fault in here while the signal is blocked ends the process.
++ * Libraries are named without their folder. */
++#ifndef PS3_LINUX_CRASH_REPORT_H
++#define PS3_LINUX_CRASH_REPORT_H
++#include "win32_compat.h"
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <fcntl.h>
++#include <sys/prctl.h>
++#include <sys/uio.h>
++#include <unistd.h>
++
++static inline void crash_say(const char* fmt, ...)
++{
++    char b[640]; va_list ap; va_start(ap, fmt);
++    int n = vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
++    if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;
++    for (int at = 0; at < n;) { const ssize_t w = write(2, b + at, (size_t)(n - at)); if (w <= 0) return; at += (int)w; }
++}
++
++static inline int crash_read(uintptr_t from, void* to, size_t n)
++{
++    struct iovec l = { to, n }, r = { (void*)from, n };
++    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
++}
++
++/* The file that holds the address and the address's offset from where that file begins ("addr2line -e FILE OFFSET").
++ * Returns 0 when no file does. */
++static inline int crash_module(uintptr_t pc, char* name, size_t cap, uintptr_t* off)
++{
++    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
++    if (fd < 0) return 0;
++    char buf[2048], line[512], file[512]; size_t len = 0; uintptr_t base = 0; int found = 0; ssize_t got;
++    file[0] = 0;
++    while (!found && (got = read(fd, buf, sizeof buf)) > 0)
++        for (ssize_t i = 0; i < got && !found; i++) {
++            if (buf[i] != '\n') { if (len < sizeof line - 1) line[len++] = buf[i]; continue; }
++            line[len] = 0; len = 0;
++            uintptr_t v[2] = { 0, 0 }; const char* p = line;
++            for (int k = 0; k < 2; k++, p++)
++                for (; (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'); p++) v[k] = v[k] << 4 | (uintptr_t)(*p <= '9' ? *p - '0' : *p - 'a' + 10);
++            const char* path = strchr(line, '/');
++            if (path && strcmp(path, file)) { strcpy(file, path); base = v[0]; }
++            if (pc < v[0] || pc >= v[1]) continue;
++            found = 1;
++            if (path) { snprintf(name, cap, "%s", strrchr(path, '/') + 1); *off = pc - base; } else found = -1;
++        }
++    close(fd);
++    return found > 0;
++}
++
++/* gpr: the guest thread's registers, NULL on a thread that is none of the game's; mem: the guest's memory. */
++static inline void linux_crash_report(const EXCEPTION_POINTERS* ep, const uint64_t* gpr, uint32_t lr, uint32_t ctr, const uint8_t* mem,
++                                      uint32_t hle_nid, const char* hle_name)
++{
++    static LONG said = 0;
++    if (InterlockedIncrement(&said) > 1) return;   /* a second thread, or a fault of another kind in here */
++    const EXCEPTION_RECORD* er = ep->ExceptionRecord; const CONTEXT* c = ep->ContextRecord;
++    const uintptr_t pc = (uintptr_t)er->ExceptionAddress; char name[128]; uintptr_t off = 0;
++    char thread[17] = ""; prctl(PR_GET_NAME, thread, 0, 0, 0);
++    crash_say("\n[CRASH] code=0x%08lX pc=%p thread '%s'\n", (unsigned long)er->ExceptionCode, er->ExceptionAddress, thread);
++    if (crash_module(pc, name, sizeof name, &off)) crash_say("[CRASH] in %s+0x%llX\n", name, (unsigned long long)off);
++    else crash_say("[CRASH] in no file: a call through a bad pointer, or code made at run time\n");
++    if (er->NumberParameters >= 2) {
++        const uintptr_t at = (uintptr_t)er->ExceptionInformation[1];
++        crash_say("[CRASH] %s fault address 0x%llX", at == pc ? "execute" : er->ExceptionInformation[0] ? "write" : "read", (unsigned long long)at);
++        if (mem && at >= (uintptr_t)mem && at - (uintptr_t)mem < 0x100000000ull) crash_say(" = guest 0x%08X", (uint32_t)(at - (uintptr_t)mem));
++        crash_say("\n");
++    }
++#if defined(__x86_64__)
++    crash_say("[CRASH] rax=%llX rbx=%llX rcx=%llX rdx=%llX rsi=%llX rdi=%llX rbp=%llX rsp=%llX\n",
++              c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rbp, c->Rsp);
++    crash_say("[CRASH] r8=%llX r9=%llX r10=%llX r11=%llX r12=%llX r13=%llX r14=%llX r15=%llX\n",
++              c->R8, c->R9, c->R10, c->R11, c->R12, c->R13, c->R14, c->R15);
++#else
++    (void)c;
++#endif
++    if (!gpr) { crash_say("[CRASH] not a thread of the game\n"); return; }
++    crash_say("[CRASH] last HLE NID 0x%08X (%s)\n", hle_nid, hle_name ? hle_name : "");
++    crash_say("[CRASH] guest ctr=0x%08X lr=0x%08X\n", ctr, lr);
++    for (int i = 0; i < 32; i += 8)
++        crash_say("[CRASH] r%d..r%d: %llX %llX %llX %llX %llX %llX %llX %llX\n", i, i + 7, (unsigned long long)gpr[i], (unsigned long long)gpr[i + 1],
++                  (unsigned long long)gpr[i + 2], (unsigned long long)gpr[i + 3], (unsigned long long)gpr[i + 4], (unsigned long long)gpr[i + 5],
++                  (unsigned long long)gpr[i + 6], (unsigned long long)gpr[i + 7]);
++    /* The guest's callers: a frame begins with the address of the one above it, whose saved lr is at 0x10. */
++    uint32_t sp = (uint32_t)gpr[1]; uint64_t v;
++    crash_say("[CRASH] guest callers:");
++    for (int i = 0; mem && i < 24 && crash_read((uintptr_t)mem + sp, &v, 8); i++) {
++        const uint32_t up = (uint32_t)__builtin_bswap64(v);
++        if (up <= sp || (up & 7) || !crash_read((uintptr_t)mem + up + 0x10, &v, 8)) break;
++        crash_say(" %08X", (uint32_t)__builtin_bswap64(v));
++        sp = up;
++    }
++    crash_say("\n");
++}
++#endif
+diff --git a/runtime/platform/tests/test_linux_crash_report.c b/runtime/platform/tests/test_linux_crash_report.c
+new file mode 100644
+index 00000000..e023ac80
+--- /dev/null
++++ b/runtime/platform/tests/test_linux_crash_report.c
+@@ -0,0 +1,71 @@
++/* What linux_crash_report.h says about a bad access, and that the process still ends by it. Each case is a child whose
++ * stderr the parent reads; a child that hangs is ended by its alarm. Linux only, no game files. From the ps3recomp root:
++ *   clang -std=gnu17 -D_GNU_SOURCE -Wall runtime/platform/tests/test_linux_crash_report.c runtime/platform/win32_compat.c -lpthread -o t && ./t
++ */
++#include "../linux_crash_report.h"
++#undef NDEBUG
++#include <assert.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdlib.h>
++#include <sys/mman.h>
++#include <sys/wait.h>
++
++static uint64_t s_gpr[32]; static const uint64_t* s_use; static uint8_t* s_mem;
++static LONG WINAPI filter(EXCEPTION_POINTERS* ep)
++{
++    linux_crash_report(ep, s_use, 0x1234u, 0x5678u, s_mem, 0xABCDu, "someCall");
++    return EXCEPTION_CONTINUE_SEARCH;
++}
++static void be64(uint32_t at, uint64_t v) { v = __builtin_bswap64(v); memcpy(s_mem + at, &v, 8); }
++static void* volatile s_bad;
++static void* hold(void* p) { flockfile(stderr); *(volatile int*)p = 1; pause(); return NULL; }
++static void* also(void* p) { (void)p; *(volatile int*)s_bad = 1; return NULL; }
++
++static void in_the_program(void) { *(volatile int*)(s_mem + 0x20000) = 1; }          /* the guest's memory, a page without access */
++static void in_a_library(void) { static char b[4096]; memcpy(b, s_bad, sizeof b); __asm__ volatile("" : : "r"(b) : "memory"); }
++static void bad_pointer(void) { ((void (*)(void))s_bad)(); }
++static void no_game_thread(void) { s_use = NULL; in_the_program(); }
++static void report_faults(void) { s_use = (const uint64_t*)s_bad; in_the_program(); }
++static void broken_stack(void) { s_gpr[1] = 0x20000; in_the_program(); }              /* r1 points at the closed page */
++static void stream_held(void) { volatile int up = 0; pthread_t t; pthread_create(&t, NULL, hold, (void*)&up); while (!up) usleep(1000); in_the_program(); }
++static void two_at_once(void) { pthread_t t[4]; for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, also, NULL); pause(); }
++
++static char s_out[16384];
++static void run(const char* name, void (*die)(void))
++{
++    int p[2]; assert(!pipe(p)); fflush(NULL);
++    const pid_t pid = fork(); assert(pid >= 0);
++    if (!pid) { dup2(p[1], 2); close(p[0]); close(p[1]); alarm(20); SetUnhandledExceptionFilter(filter); die(); _exit(0); }
++    close(p[1]); size_t n = 0; ssize_t r;
++    while (n < sizeof s_out - 1 && (r = read(p[0], s_out + n, sizeof s_out - 1 - n)) > 0) n += (size_t)r;
++    s_out[n] = 0; close(p[0]);
++    int st; assert(waitpid(pid, &st, 0) == pid);
++    if (getenv("SHOW")) printf("--- %s\n%s", name, s_out);
++    assert(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
++    assert(!strchr(s_out, '/'));   /* no folders */
++}
++#define HAS(x) assert(strstr(s_out, x))
++#define NOT(x) assert(!strstr(s_out, x))
++
++int main(void)
++{
++    s_mem = mmap(NULL, 0x40000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); assert(s_mem != MAP_FAILED);
++    assert(!mprotect(s_mem + 0x20000, 0x1000, PROT_NONE));
++    s_bad = s_mem + 0x20000; s_use = s_gpr;
++    for (int i = 0; i < 32; i++) s_gpr[i] = 0x100u + (unsigned)i;
++    s_gpr[1] = 0x8000; be64(0x8000, 0x8100); be64(0x8110, 0x00AAAAAAu); be64(0x8100, 0x8200); be64(0x8210, 0x00BBBBBBu); be64(0x8200, 0);
++
++    run("in the program", in_the_program);
++    HAS("[CRASH] in test_linux_crash_report+0x"); HAS("write fault address"); HAS("= guest 0x00020000\n"); HAS("guest ctr=0x00005678 lr=0x00001234"); HAS("0x0000ABCD (someCall)");
++    HAS("r24..r31: 118 119 11A 11B 11C 11D 11E 11F\n"); HAS("guest callers: 00AAAAAA 00BBBBBB\n");
++    run("in a library", in_a_library); HAS("[CRASH] in libc"); HAS("read fault address");
++    run("bad pointer", bad_pointer); HAS("execute fault address");
++    run("no game thread", no_game_thread); HAS("not a thread of the game"); NOT("guest callers");
++    run("report faults", report_faults); HAS("write fault address"); NOT("guest callers");
++    run("broken stack", broken_stack); HAS("guest callers:\n");
++    run("stream held", stream_held); HAS("guest callers: 00AAAAAA 00BBBBBB\n");
++    run("four at once", two_at_once); HAS("code=0x"); assert(!strstr(strstr(s_out, "code=0x") + 1, "code=0x"));
++    printf("test_linux_crash_report: ok\n");
++    return 0;
++}
 diff --git a/runtime/platform/win32_compat.c b/runtime/platform/win32_compat.c
 index 11a7480..992950b 100644
 --- a/runtime/platform/win32_compat.c
@@ -59693,7 +59882,7 @@ index 35052c6..00545a7 100644
  #ifdef __cplusplus
  }
 diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
-index a55afb0..fa29ad6 100644
+index a55afb0..6ddc0ee 100644
 --- a/runtime/ppu/tests/boot_main.cpp
 +++ b/runtime/ppu/tests/boot_main.cpp
 @@ -42,6 +42,12 @@
@@ -59960,7 +60149,26 @@ index a55afb0..fa29ad6 100644
      HMODULE mod = NULL;
      GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                         GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-@@ -296,6 +446,23 @@ extern "C" int  rsx_metal_backend_pump_messages(void);
+@@ -204,6 +354,18 @@ static LONG WINAPI ydkj_crash_filter(EXCEPTION_POINTERS* ep)
+     fflush(stderr);
+     return EXCEPTION_EXECUTE_HANDLER;
+ }
++#elif defined(__linux__) && !defined(__ANDROID__)
++#include "../../platform/linux_crash_report.h"
++extern "C" uint32_t    g_last_hle_nid;    /* ppu_hle.cpp breadcrumb */
++extern "C" const char* g_last_hle_name;
++extern "C" uint8_t*    vm_base;
++extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;
++static LONG WINAPI linux_crash_filter(EXCEPTION_POINTERS* ep)
++{
++    const ppu_context* c = g_active_ctx;
++    linux_crash_report(ep, c ? c->gpr : NULL, c ? (uint32_t)c->lr : 0, c ? (uint32_t)c->ctr : 0, vm_base, g_last_hle_nid, g_last_hle_name);
++    return EXCEPTION_CONTINUE_SEARCH;   /* the process ends by the same signal as before */
++}
+ #endif
+ 
+ #ifdef _WIN32
+@@ -296,6 +458,23 @@ extern "C" int  rsx_metal_backend_pump_messages(void);
  #  define rsx_backend_init    rsx_metal_backend_init
  #  define rsx_backend_present rsx_metal_backend_present
  #  define rsx_backend_pump    rsx_metal_backend_pump_messages
@@ -59984,7 +60192,7 @@ index a55afb0..fa29ad6 100644
  #else
  extern "C" int  rsx_null_backend_init(uint32_t w, uint32_t h, const char* title);
  extern "C" void rsx_null_backend_present(void);
-@@ -305,7 +472,12 @@ extern "C" int  rsx_null_backend_pump_messages(void);
+@@ -305,7 +484,12 @@ extern "C" int  rsx_null_backend_pump_messages(void);
  #  define rsx_backend_pump    rsx_null_backend_pump_messages
  #endif
  extern "C" void cellGcm_rsx_process_fifo(void);   /* cellGcmSys.c: drain get->put */
@@ -59997,7 +60205,7 @@ index a55afb0..fa29ad6 100644
  extern "C" unsigned cellGcm_flip_request_count(void);
  extern "C" unsigned cellGcmGetCurrentDisplayBufferId(void);
  extern "C" int sys_event_queue_inject(unsigned int, unsigned long long, unsigned long long, unsigned long long, unsigned long long);
-@@ -323,6 +495,7 @@ extern "C" int   rsx_live_draw_init(void* hwnd, uint32_t w, uint32_t h,
+@@ -323,6 +507,7 @@ extern "C" int   rsx_live_draw_init(void* hwnd, uint32_t w, uint32_t h,
  extern "C" void  rsx_live_draw_present(uint32_t buffer_id);
  extern "C" uint32_t rsx_live_draw_get_frames(void);
  extern "C" uint32_t rsx_live_draw_get_last_draws(void);
@@ -60005,7 +60213,7 @@ index a55afb0..fa29ad6 100644
  extern "C" int   rsx_null_backend_init(uint32_t w, uint32_t h, const char* title);
  extern "C" int   rsx_null_backend_pump_messages(void);
  extern "C" void* rsx_null_backend_get_hwnd(void);
-@@ -376,6 +549,7 @@ static void rsx_present_frame(void)
+@@ -376,6 +561,7 @@ static void rsx_present_frame(void)
      if (s_rsx_live) rsx_live_draw_present(cellGcmGetCurrentDisplayBufferId());
      else            rsx_backend_present();   /* platform backend: D3D12 / Metal / null */
  }
@@ -60013,7 +60221,7 @@ index a55afb0..fa29ad6 100644
  static int rsx_pump_messages(void)
  { return s_rsx_live ? rsx_null_backend_pump_messages() : rsx_backend_pump(); }
  
-@@ -386,12 +560,52 @@ static int rsx_pump_messages(void)
+@@ -386,12 +572,52 @@ static int rsx_pump_messages(void)
   * deliberately not counted: they carry no guest frame. */
  static volatile LONG g_frames_presented = 0;
  extern "C" unsigned ppu_boot_frames_presented(void) { return (unsigned)g_frames_presented; }
@@ -60066,7 +60274,7 @@ index a55afb0..fa29ad6 100644
  }
  
  /* ---- Guest-PC sampling profiler (PS3_GUEST_PROF=1) -----------------------
-@@ -446,8 +660,35 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+@@ -446,8 +672,35 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
  
  extern "C" const char* cellGame_get_title(void);   /* PARAM.SFO TITLE, for the caption */
  
@@ -60102,7 +60310,7 @@ index a55afb0..fa29ad6 100644
      /* Window caption: $PS3_TITLE wins, else the TITLE field PARAM.SFO already
       * gave cellGame, else a neutral name. It used to fall back to a specific
       * other title, so every port announced itself as that game. */
-@@ -479,42 +720,156 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+@@ -479,42 +732,156 @@ static DWORD WINAPI vblank_ticker(LPVOID)
          rsx_ok = (rsx_backend_init(rsx_w, rsx_h, _title) == 0);
      }
      fprintf(stderr, "[rsx] backend init %s\n", rsx_ok ? "OK -- window open" : "FAILED");
@@ -60270,7 +60478,7 @@ index a55afb0..fa29ad6 100644
              fired++;
          }
          if (fired >= 240) next_tick = now;   /* fell too far behind -> resync */
-@@ -523,10 +878,7 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+@@ -523,10 +890,7 @@ static DWORD WINAPI vblank_ticker(LPVOID)
           * at 16ms per fence wave's six passes paced the guest to ~7 fps.
           * The real RSX writes those fences in microseconds. */
          if (rsx_ok) {
@@ -60282,7 +60490,7 @@ index a55afb0..fa29ad6 100644
              cellGcm_rsx_process_fifo();
          }
          /* YDKJ_INJECT_Q3: the main thread polls q3 (load/state-complete) each frame but
-@@ -538,7 +890,17 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+@@ -538,7 +902,17 @@ static DWORD WINAPI vblank_ticker(LPVOID)
              if(++s_q3 % 8 == 0){ int r=sys_event_queue_inject(qid, 0x1234, 0, 0, 0);
                static int _n=0; if(_n++<12) fprintf(stderr,"[INJQ3] injected q%u event rc=%d\n",qid,r); } }
          if (rsx_ok) {
@@ -60300,7 +60508,7 @@ index a55afb0..fa29ad6 100644
              if (getenv("YDKJ_PACETRACE")) {
                  static ULONGLONG s_win=0; static int s_pf=0, s_pres=0; static ULONGLONG s_presms=0;
                  s_pf += fired; s_pres++;
-@@ -934,45 +1296,45 @@ static DWORD WINAPI debug_console(LPVOID param)
+@@ -934,45 +1308,45 @@ static DWORD WINAPI debug_console(LPVOID param)
              dump_threads("console", self);
          } else if (!strcmp(verb, "find32") && sscanf(cmd, "%*s %x", &a) == 1) {
              /* find32 <hex>: every aligned big-endian u32 equal to <hex> in committed
@@ -60375,7 +60583,7 @@ index a55afb0..fa29ad6 100644
          } else if (!strcmp(verb, "prof") && sscanf(cmd, "%*s %u %u", &a, &b) >= 1) {
              dbg_prof((DWORD)a, b ? b : 5);
          } else if (!strcmp(verb, "hle")) {
-@@ -1083,8 +1445,151 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
+@@ -1083,8 +1457,151 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
  }
  #endif
  
@@ -60527,7 +60735,7 @@ index a55afb0..fa29ad6 100644
      /* <PPU ELF> [--username NAME] [--psnr host[:port]], flags in any order. */
      const char* elf = NULL;
      const char* username = NULL;
-@@ -1106,6 +1611,7 @@ int main(int argc, char** argv)
+@@ -1106,6 +1623,7 @@ int main(int argc, char** argv)
  
  #ifdef _WIN32
  #pragma comment(lib, "winmm.lib")
@@ -60535,7 +60743,16 @@ index a55afb0..fa29ad6 100644
      timeBeginPeriod(1);   /* 1ms timer resolution: the default ~15.6ms granularity
                             * inflates every sub-15ms wait (the game's event polls,
                             * usleeps) and throttled the whole title. */
-@@ -1136,13 +1642,36 @@ int main(int argc, char** argv)
+@@ -1121,6 +1639,8 @@ int main(int argc, char** argv)
+     { ULONG g=256*1024; SetThreadStackGuarantee(&g); }  /* reserve stack so the SO handler can run */
+     signal(SIGABRT, ydkj_abort_handler);
+     setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: don't lose prints on kill */
++#elif defined(__linux__) && !defined(__ANDROID__)
++    SetUnhandledExceptionFilter(linux_crash_filter);
+ #endif
+ 
+     /* Flat VM: one host buffer, guest addr -> vm_base + addr. This maps the
+@@ -1136,13 +1656,36 @@ int main(int argc, char** argv)
      /* Reserve the full 4 GB guest space; pages commit on first touch via the VEH. */
      AddVectoredExceptionHandler(1, guard_report_veh);  /* diagnose 0x80000001 silent deaths */
      AddVectoredExceptionHandler(1, vm_commit_veh);
@@ -60573,7 +60790,7 @@ index a55afb0..fa29ad6 100644
  
      uint32_t entry = ppu_load_elf(elf);
      if (!entry) { printf("load failed\n"); return 1; }
-@@ -1242,7 +1771,8 @@ int main(int argc, char** argv)
+@@ -1242,7 +1785,8 @@ int main(int argc, char** argv)
  #ifdef _WIN32
      fprintf(stderr, "[boot] MAIN guest thread tid=%lu\n", (unsigned long)GetCurrentThreadId());
  #endif
