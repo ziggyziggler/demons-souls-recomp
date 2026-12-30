@@ -7951,3 +7951,8 @@ cellSpursTaskAttributeSetExitCodeContainer, sceNpBasicGetMatchingInvitationEntry
      - The ATRAC3plus bit reader loads 4 bytes at a time without a limit check. cellAtrac.c kept a streamed track in a malloc block of exactly the file's size, and Android puts large blocks right against a guard page, so the last frame could be read past the end.
      - Now 4096 zero bytes follow the file. The sound does not change. 9 of the disc's 587 longer tracks crashed before, none now (the author's run on a handheld, Android 13).
      - libs/codec/tests/test_atrac_track_end.c needs no game files.
+516. **Linux: with no sound device at the start the game stayed silent (2026-12-30).**
+     - cellAudioInit opens the device once. When there is none (a headset switched on later, a sound server that starts later), the mixing thread went on without one for good.
+     - Now the mixing thread looks for one every 2 s, after five tries every 10 s, until it has one. The log says so once. A device that goes while it is in use is still SDL's business. The same code runs on macOS (not tried); Android's watchdog and Windows are as before.
+     - Not everybody was hit: where PipeWire's PulseAudio part makes a dummy output, SDL opens that and is moved to the real one later. It happens when SDL uses PipeWire or ALSA itself.
+     - libs/audio/tests/test_audio_late_device.c: the first open fails, one appears a second later (SDL's dummy driver). Silent for good before, found and fed now.

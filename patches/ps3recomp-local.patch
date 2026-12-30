@@ -1085,7 +1085,7 @@ index 0000000..7a9213a
 +
 +#endif
 diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
-index 02b751b..e8dfca5 100644
+index 02b751b..11edd35 100644
 --- a/libs/audio/cellAudio.c
 +++ b/libs/audio/cellAudio.c
 @@ -31,6 +31,9 @@ extern int      sys_event_queue_push_by_id(uint32_t queue_id,
@@ -1126,7 +1126,7 @@ index 02b751b..e8dfca5 100644
  
  /* Portable threading */
  #ifdef _WIN32
-@@ -158,23 +168,82 @@ static mutex_t       s_audio_mutex;
+@@ -158,23 +168,83 @@ static mutex_t       s_audio_mutex;
  /* Output mix buffer (stereo, one block worth) */
  static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
  
@@ -1163,6 +1163,7 @@ index 02b751b..e8dfca5 100644
 + * reopens, and the event watch's queue calls on another thread can still overlap a close. */
 +static volatile SDL_AudioDeviceID s_sdl_audio_dev = 0;
 +static Uint32 s_sdl_open_ms;   /* SDL_GetTicks at the last open */
++static int s_sdl_open_again;   /* tried before: why it failed is in the log already */
 +#if defined(__ANDROID__)
 +static AudioStall  s_sdl_audio_stall;
 +static AudioReopen s_sdl_audio_reopen;
@@ -1216,15 +1217,16 @@ index 02b751b..e8dfca5 100644
      SDL_AudioSpec want, have;
      memset(&want, 0, sizeof(want));
      want.freq     = CELL_AUDIO_SAMPLE_RATE;
-@@ -183,37 +252,74 @@ static int audio_backend_init(void)
+@@ -183,37 +253,74 @@ static int audio_backend_init(void)
      want.samples  = CELL_AUDIO_BLOCK_SAMPLES;
      want.callback = NULL; /* We'll use SDL_QueueAudio */
  
 -    s_sdl_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
 -    if (s_sdl_audio_dev == 0) {
+-        printf("[cellAudio] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
 +    const SDL_AudioDeviceID dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
 +    if (dev == 0) {
-         printf("[cellAudio] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
++        if (!s_sdl_open_again) printf("[cellAudio] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
          return -1;
      }
  
@@ -1246,7 +1248,7 @@ index 02b751b..e8dfca5 100644
 +{
 +    if (SDL_WasInit(SDL_INIT_AUDIO) == 0) {
 +        if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
-+            printf("[cellAudio] SDL audio init failed: %s\n", SDL_GetError());
++            if (!s_sdl_open_again) printf("[cellAudio] SDL audio init failed: %s\n", SDL_GetError());
 +            return -1;
 +        }
 +    }
@@ -1302,7 +1304,7 @@ index 02b751b..e8dfca5 100644
             CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
  }
  
-@@ -221,12 +327,90 @@ static void audio_backend_wait(void) { SDL_Delay(1); }
+@@ -221,12 +328,112 @@ static void audio_backend_wait(void) { SDL_Delay(1); }
  
  static u32 audio_backend_queued_samples(void)
  {
@@ -1326,6 +1328,28 @@ index 02b751b..e8dfca5 100644
 +#endif
 +}
 +
++#if !defined(__ANDROID__)
++/* There was no device when the game started: look for one every 2 s, after five tries every 10 s. SDL's sound part is
++ * begun anew each time, its list of devices may still be the empty one. Returns 1 when a device is open now. (One that
++ * goes while it is in use is SDL's business: it moves to another by itself.) */
++static int audio_backend_late_open(void)
++{
++    static Uint32 next;
++    static int tries;
++    const Uint32 now = SDL_GetTicks();
++    if (!next) { next = (now + 2000) | 1u; return 0; }
++    if ((int32_t)(now - next) < 0) return 0;
++    ps3_sdl_lock();
++    if (SDL_WasInit(SDL_INIT_AUDIO)) SDL_QuitSubSystem(SDL_INIT_AUDIO);
++    s_sdl_open_again = 1;
++    const int ok = audio_backend_init() == 0;
++    ps3_sdl_unlock();
++    next = (SDL_GetTicks() + (++tries < 5 ? 2000 : 10000)) | 1u;
++    if (ok) fprintf(stderr, "[cellAudio] a sound device is there now\n");
++    return ok;
++}
++#endif
++
 +#if defined(__ANDROID__)
 +/* Close the device and open it again (the mixing thread calls this, the only thread that queues). */
 +static int audio_backend_reopen(const char* why, u32 queued)
@@ -1340,7 +1364,7 @@ index 02b751b..e8dfca5 100644
 +#endif
 +
 +/* Looked at on every turn of the mixing thread; returns 1 when it reopened the device (the queue is empty
-+ * then and the thread refills it). Android only; the other hosts' devices are not watched.
++ * then and the thread refills it). The other hosts only look for a device when there was none (above). Android:
 + *   - the output devices changed (event watch above): reopen 300 ms later, when the route has settled
 + *   - the device stopped draining its queue (audio_stall.h), or reports itself stopped: reopen
 + *   - no device (a reopen failed): try again once a second
@@ -1388,14 +1412,14 @@ index 02b751b..e8dfca5 100644
 +    return rc == 0;
 +#else
 +    (void)queued; (void)target;
-+    return 0;
++    return s_sdl_audio_dev ? 0 : audio_backend_late_open();
 +#endif
 +}
 +
  #endif /* AUDIO_BACKEND_SDL2 */
  
  #if AUDIO_BACKEND_WASAPI
-@@ -235,6 +419,45 @@ static IAudioClient*        s_wasapi_client = NULL;
+@@ -235,6 +442,45 @@ static IAudioClient*        s_wasapi_client = NULL;
  static IAudioRenderClient*  s_wasapi_render = NULL;
  static HANDLE               s_wasapi_event  = NULL;
  static UINT32               s_wasapi_buf_frames = 0;
@@ -1441,7 +1465,7 @@ index 02b751b..e8dfca5 100644
  
  static int audio_backend_init(void)
  {
-@@ -265,8 +488,8 @@ static int audio_backend_init(void)
+@@ -265,8 +511,8 @@ static int audio_backend_init(void)
  
      hr = device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL,
                                     NULL, (void**)&s_wasapi_client);
@@ -1451,7 +1475,7 @@ index 02b751b..e8dfca5 100644
          printf("[cellAudio] Failed to activate audio client: 0x%08lX\n", hr);
          return -1;
      }
-@@ -316,6 +539,7 @@ static int audio_backend_init(void)
+@@ -316,6 +562,7 @@ static int audio_backend_init(void)
              printf("[cellAudio] WASAPI Initialize failed: 0x%08lX\n", hr);
              s_wasapi_client->lpVtbl->Release(s_wasapi_client);
              s_wasapi_client = NULL;
@@ -1459,7 +1483,7 @@ index 02b751b..e8dfca5 100644
              CloseHandle(s_wasapi_event);
              s_wasapi_event = NULL;
              return -1;
-@@ -334,9 +558,17 @@ static int audio_backend_init(void)
+@@ -334,9 +581,17 @@ static int audio_backend_init(void)
          printf("[cellAudio] Failed to get render client: 0x%08lX\n", hr);
          s_wasapi_client->lpVtbl->Release(s_wasapi_client);
          s_wasapi_client = NULL;
@@ -1477,7 +1501,7 @@ index 02b751b..e8dfca5 100644
      s_wasapi_client->lpVtbl->Start(s_wasapi_client);
      return 0;
  }
-@@ -346,6 +578,10 @@ static void audio_backend_shutdown(void)
+@@ -346,6 +601,10 @@ static void audio_backend_shutdown(void)
      if (s_wasapi_client) {
          s_wasapi_client->lpVtbl->Stop(s_wasapi_client);
      }
@@ -1488,7 +1512,7 @@ index 02b751b..e8dfca5 100644
      if (s_wasapi_render) {
          s_wasapi_render->lpVtbl->Release(s_wasapi_render);
          s_wasapi_render = NULL;
-@@ -386,9 +622,24 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+@@ -386,9 +645,24 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
          memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
          s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples,
                                                 mute ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
@@ -1513,7 +1537,7 @@ index 02b751b..e8dfca5 100644
  /* Frames the device can take right now; -1 with no device open. */
  static int audio_backend_room(void)
  {
-@@ -405,6 +656,27 @@ static int audio_backend_room(void)
+@@ -405,6 +679,27 @@ static int audio_backend_room(void)
      return (int)(s_wasapi_buf_frames - padding);
  }
  
@@ -1541,7 +1565,7 @@ index 02b751b..e8dfca5 100644
  /* Block until the device has consumed some of its buffer. */
  static void audio_backend_wait(void)
  {
-@@ -477,8 +749,9 @@ static void audio_mix_one_block(void)
+@@ -477,8 +772,9 @@ static void audio_mix_one_block(void)
           * vs which block the read cursor is on -- distinguishes "writer never
           * writes" from "writer and reader cycle out of phase". */
          { static int s_pk = -1; if (s_pk < 0) s_pk = getenv("AUDIO_PEAK") ? 1 : 0;
@@ -1553,7 +1577,7 @@ index 02b751b..e8dfca5 100644
                  char map[36]; u32 b;
                  for (b = 0; b < nblock && b < 32; b++) {
                      const float* bp = port->buffer + b * CELL_AUDIO_BLOCK_SAMPLES * nch;
-@@ -488,8 +761,11 @@ static void audio_mix_one_block(void)
+@@ -488,8 +784,11 @@ static void audio_mix_one_block(void)
                      map[b] = nz ? '#' : '.';
                  }
                  map[b] = 0;
@@ -1567,7 +1591,7 @@ index 02b751b..e8dfca5 100644
              } } }
  
          for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
-@@ -544,6 +820,9 @@ static void audio_mix_one_block(void)
+@@ -544,6 +843,9 @@ static void audio_mix_one_block(void)
   * Mixing thread
   * -----------------------------------------------------------------------*/
  
@@ -1577,7 +1601,7 @@ index 02b751b..e8dfca5 100644
  static void audio_notify_event_queues(void)
  {
      /* Push the audio-period event (data1 = CELL_AUDIO_EVENT_MIX = 0) to each
-@@ -553,14 +832,54 @@ static void audio_notify_event_queues(void)
+@@ -553,14 +855,54 @@ static void audio_notify_event_queues(void)
      for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++) {
          if (!s_notify_queues[i].in_use) continue;
          uint32_t qid = sys_event_find_queue_by_key(s_notify_queues[i].key);
@@ -1635,7 +1659,7 @@ index 02b751b..e8dfca5 100644
  static unsigned __stdcall audio_mix_thread_func(void* arg)
  {
      (void)arg;
-@@ -585,31 +904,106 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+@@ -585,31 +927,106 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
       * dropped the surplus: 20% of the audio thrown away, and a guest mixer
       * (GH3's FMOD) that could not keep ahead of the read index played gaps.
       * With no device, pace on the performance counter instead. */
@@ -1757,7 +1781,7 @@ index 02b751b..e8dfca5 100644
          /* AUDIO_PEAK=1: report the mixed block's peak amplitude periodically so
           * "is any port producing sound" is answerable (LBP Bink movie audio). */
          { static int _ap = -1; if (_ap < 0) _ap = getenv("AUDIO_PEAK") ? 1 : 0;
-@@ -621,8 +1015,16 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+@@ -621,8 +1038,16 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
          /* AUDIO_WAV=<file>: append the final mix as raw f32le stereo 48 kHz
           * (ffmpeg -f f32le -ar 48000 -ac 2 -i <file>). */
          { static FILE* _wf = (FILE*)-1;
@@ -1775,7 +1799,7 @@ index 02b751b..e8dfca5 100644
          audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
          /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */
          { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
-@@ -631,39 +1033,255 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+@@ -631,39 +1056,261 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
              { int nz = 0; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
                if (!nz) z++; }
              if (now - t0 >= 5000) {
@@ -1880,7 +1904,7 @@ index 02b751b..e8dfca5 100644
 +
 +    audio_thread_realtime();
 +    const double period = (double)CELL_AUDIO_BLOCK_SAMPLES * 1e9 / CELL_AUDIO_SAMPLE_RATE;
-+    const int have_dev = audio_backend_room() >= 0;
++    int have_dev = audio_backend_room() >= 0;
 +    u32 target = 20u * (CELL_AUDIO_SAMPLE_RATE / 1000);
 +    { const char* e = getenv("PS3_AUDIO_TARGET_MS"); const int ms = e ? atoi(e) : 20;
 +      if (ms >= 5 && ms <= 200) target = (u32)ms * (CELL_AUDIO_SAMPLE_RATE / 1000); }
@@ -1940,6 +1964,12 @@ index 02b751b..e8dfca5 100644
 +        if (-left > 1e9) quiet_until = now + 1e9;         /* the process was frozen (Android cached it): the queue ran empty with it */
 +        double step = period;
 +        int full = 0;
++#if !defined(__ANDROID__)
++        if (!have_dev && audio_backend_watchdog(0, 0)) {   /* none at the start, one now */
++            have_dev = 1;
++            audio_submit_silence(hold.target);
++        }
++#endif
 +        if (have_dev) {
 +            u32 queued = audio_backend_queued_samples();
 +            /* The device was not being fed on purpose (the app in the background, a reopen, a frozen process):
@@ -2038,7 +2068,7 @@ index 02b751b..e8dfca5 100644
          }
      }
  
-@@ -739,7 +1357,10 @@ s32 cellAudioInit(void)
+@@ -739,7 +1386,10 @@ s32 cellAudioInit(void)
      memset(s_notify_queues, 0, sizeof(s_notify_queues));
      mutex_init(&s_audio_mutex);
  
@@ -2050,7 +2080,7 @@ index 02b751b..e8dfca5 100644
          printf("[cellAudio] WARNING: Audio backend init failed, continuing silently\n");
          /* Don't fail -- games should still run without audio */
      }
-@@ -934,6 +1555,33 @@ s32 cellAudioPortStop(u32 portNum)
+@@ -934,6 +1584,33 @@ s32 cellAudioPortStop(u32 portNum)
      return CELL_OK;
  }
  
@@ -2283,6 +2313,70 @@ index 0000000..147fd0d
 +          assert(x.mean_q_ms < 26.0 && x.silent_ms < 25.0);
 +      } }
 +    printf("test_audio_hold: ok\n");
++    return 0;
++}
+diff --git a/libs/audio/tests/test_audio_late_device.c b/libs/audio/tests/test_audio_late_device.c
+new file mode 100644
+index 00000000..02a4b717
+--- /dev/null
++++ b/libs/audio/tests/test_audio_late_device.c
+@@ -0,0 +1,58 @@
++/* No sound device when the game starts, one 1 s later: the real mixing thread of cellAudio.c has to find it.
++ * SDL plays into its dummy driver. Linux / macOS, from the ps3recomp root (takes 5 s):
++ *   clang -std=gnu17 -D_GNU_SOURCE -w -I include libs/audio/tests/test_audio_late_device.c -lSDL2 -lm -lpthread -ffunction-sections -Wl,--gc-sections -o t && ./t
++ */
++#include <SDL2/SDL.h>
++static SDL_AudioDeviceID late_open(const char* n, int c, const SDL_AudioSpec* w, SDL_AudioSpec* h, int a);
++static int f_opens;
++#define SDL_OpenAudioDevice late_open
++#include "../cellAudio.c"
++#undef SDL_OpenAudioDevice
++#undef NDEBUG
++#include <assert.h>
++static volatile int f_there;
++static SDL_AudioDeviceID late_open(const char* n, int c, const SDL_AudioSpec* w, SDL_AudioSpec* h, int a)
++{
++    f_opens++;
++    if (!f_there) { SDL_SetError("no device yet"); return 0; }
++    return SDL_OpenAudioDevice(n, c, w, h, a);
++}
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_coh_notify_write_ppu(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++int sys_event_queue_push_by_id(uint32_t q, uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)q; (void)a; (void)b; (void)c; (void)d; return 0; }
++uint32_t sys_event_find_queue_by_key(uint64_t k) { (void)k; return 0; }
++void sys_event_spu_backlog(uint32_t* a, uint32_t* b) { *a = *b = 0; }
++int ps3_audio_thread_realtime(void) { return 0; }
++
++int main(void)
++{
++    setenv("SDL_AUDIODRIVER", "dummy", 1);
++    vm_base = mmap(NULL, 0x100000000ULL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
++    assert(vm_base != MAP_FAILED);
++    assert(cellAudioInit() == CELL_OK);
++    vm_write64(0x100, 2); vm_write64(0x108, 8); vm_write64(0x110, 0);
++    assert(cellAudioPortOpen((void*)0x100, (void*)0x200) == CELL_OK);
++    assert(cellAudioPortStart(vm_read32(0x200)) == CELL_OK);
++    usleep(1000000);
++    assert(!s_sdl_audio_dev && f_opens == 1);
++    f_there = 1;
++    usleep(3000000);
++    assert(s_sdl_audio_dev);                                   /* found */
++    const u32 queued = audio_backend_queued_samples();
++    assert(queued > 0 && queued < 4800);                       /* fed, and not piling up */
++    const int opens = f_opens;
++    usleep(1000000);
++    assert(f_opens == opens);                                  /* and left alone from then on */
++    printf("test_audio_late_device: ok (%.1f ms queued)\n", queued / 48.0);
 +    return 0;
 +}
 diff --git a/libs/audio/tests/test_audio_posix_loop.c b/libs/audio/tests/test_audio_posix_loop.c
