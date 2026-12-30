@@ -7951,3 +7951,7 @@ cellSpursTaskAttributeSetExitCodeContainer, sceNpBasicGetMatchingInvitationEntry
      - The ATRAC3plus bit reader loads 4 bytes at a time without a limit check. cellAtrac.c kept a streamed track in a malloc block of exactly the file's size, and Android puts large blocks right against a guard page, so the last frame could be read past the end.
      - Now 4096 zero bytes follow the file. The sound does not change. 9 of the disc's 587 longer tracks crashed before, none now (the author's run on a handheld, Android 13).
      - libs/codec/tests/test_atrac_track_end.c needs no game files.
+514. **Sounds behind the player were too quiet on two speakers (2026-12-30).**
+     - The game mixes for 7.1 and the port folds the eight channels to two. The first pair around the listener came in at 0.5, the second at 0.3, the centre at 0.707. The usual rule for two speakers has all of them at 0.707 (3 dB down), and RPCS3 does it so.
+     - In the running game (1-1, 8 places, the eight channels recorded) only left, right and the first pair carry sound, so what changes is 3 dB for what is behind or beside the player: a sound fully behind was 5.9 dB weaker than in front, now 2.9 dB. The whole mix of that recording is 0.13 dB louder and its peak the same (0.765), so nothing is cut.
+     - The front and the bass channel are as before. No switch. libs/audio/tests/test_audio_downmix.c checks each channel by itself. All systems share this mixer; tried on Linux only.

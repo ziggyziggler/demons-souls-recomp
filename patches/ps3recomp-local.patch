@@ -1085,7 +1085,7 @@ index 0000000..7a9213a
 +
 +#endif
 diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
-index 02b751b..e8dfca5 100644
+index 02b751b..11acfef 100644
 --- a/libs/audio/cellAudio.c
 +++ b/libs/audio/cellAudio.c
 @@ -31,6 +31,9 @@ extern int      sys_event_queue_push_by_id(uint32_t queue_id,
@@ -1567,7 +1567,28 @@ index 02b751b..e8dfca5 100644
              } } }
  
          for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
-@@ -544,6 +820,9 @@ static void audio_mix_one_block(void)
+@@ -502,14 +778,15 @@ static void audio_mix_one_block(void)
+                 left = right = ld_be_f32(&src[s]) * level;
+             }
+ 
+-            /* If 7.1, mix center and other channels into stereo */
++            /* If 7.1, mix center and other channels into stereo. The centre and both pairs around the listener come in
++             * 3 dB down, the usual rule for two speakers (RPCS3 does the same). */
+             if (nch == 8) {
+                 float center = ld_be_f32(&src[s * 8 + 2]) * level * 0.707f;
+                 float lfe    = ld_be_f32(&src[s * 8 + 3]) * level * 0.5f;
+-                float rl     = ld_be_f32(&src[s * 8 + 4]) * level * 0.5f;
+-                float rr     = ld_be_f32(&src[s * 8 + 5]) * level * 0.5f;
+-                float sl     = ld_be_f32(&src[s * 8 + 6]) * level * 0.3f;
+-                float sr     = ld_be_f32(&src[s * 8 + 7]) * level * 0.3f;
++                float rl     = ld_be_f32(&src[s * 8 + 4]) * level * 0.707f;
++                float rr     = ld_be_f32(&src[s * 8 + 5]) * level * 0.707f;
++                float sl     = ld_be_f32(&src[s * 8 + 6]) * level * 0.707f;
++                float sr     = ld_be_f32(&src[s * 8 + 7]) * level * 0.707f;
+                 left  += center + lfe + rl + sl;
+                 right += center + lfe + rr + sr;
+             }
+@@ -544,6 +821,9 @@ static void audio_mix_one_block(void)
   * Mixing thread
   * -----------------------------------------------------------------------*/
  
@@ -1577,7 +1598,7 @@ index 02b751b..e8dfca5 100644
  static void audio_notify_event_queues(void)
  {
      /* Push the audio-period event (data1 = CELL_AUDIO_EVENT_MIX = 0) to each
-@@ -553,14 +832,54 @@ static void audio_notify_event_queues(void)
+@@ -553,14 +833,54 @@ static void audio_notify_event_queues(void)
      for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++) {
          if (!s_notify_queues[i].in_use) continue;
          uint32_t qid = sys_event_find_queue_by_key(s_notify_queues[i].key);
@@ -1635,7 +1656,7 @@ index 02b751b..e8dfca5 100644
  static unsigned __stdcall audio_mix_thread_func(void* arg)
  {
      (void)arg;
-@@ -585,31 +904,106 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+@@ -585,31 +905,106 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
       * dropped the surplus: 20% of the audio thrown away, and a guest mixer
       * (GH3's FMOD) that could not keep ahead of the read index played gaps.
       * With no device, pace on the performance counter instead. */
@@ -1757,7 +1778,7 @@ index 02b751b..e8dfca5 100644
          /* AUDIO_PEAK=1: report the mixed block's peak amplitude periodically so
           * "is any port producing sound" is answerable (LBP Bink movie audio). */
          { static int _ap = -1; if (_ap < 0) _ap = getenv("AUDIO_PEAK") ? 1 : 0;
-@@ -621,8 +1015,16 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+@@ -621,8 +1016,16 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
          /* AUDIO_WAV=<file>: append the final mix as raw f32le stereo 48 kHz
           * (ffmpeg -f f32le -ar 48000 -ac 2 -i <file>). */
          { static FILE* _wf = (FILE*)-1;
@@ -1775,7 +1796,7 @@ index 02b751b..e8dfca5 100644
          audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
          /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */
          { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
-@@ -631,39 +1033,255 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+@@ -631,39 +1034,255 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
              { int nz = 0; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
                if (!nz) z++; }
              if (now - t0 >= 5000) {
@@ -2038,7 +2059,7 @@ index 02b751b..e8dfca5 100644
          }
      }
  
-@@ -739,7 +1357,10 @@ s32 cellAudioInit(void)
+@@ -739,7 +1358,10 @@ s32 cellAudioInit(void)
      memset(s_notify_queues, 0, sizeof(s_notify_queues));
      mutex_init(&s_audio_mutex);
  
@@ -2050,7 +2071,7 @@ index 02b751b..e8dfca5 100644
          printf("[cellAudio] WARNING: Audio backend init failed, continuing silently\n");
          /* Don't fail -- games should still run without audio */
      }
-@@ -934,6 +1555,33 @@ s32 cellAudioPortStop(u32 portNum)
+@@ -934,6 +1556,33 @@ s32 cellAudioPortStop(u32 portNum)
      return CELL_OK;
  }
  
@@ -2084,6 +2105,69 @@ index 02b751b..e8dfca5 100644
  s32 cellAudioGetPortBlockTag(u32 portNum, u64 blockNo, u64* tag)
  {
      uint32_t tag_ea = (uint32_t)(uintptr_t)tag;
+diff --git a/libs/audio/tests/test_audio_downmix.c b/libs/audio/tests/test_audio_downmix.c
+new file mode 100644
+index 00000000..802595cc
+--- /dev/null
++++ b/libs/audio/tests/test_audio_downmix.c
+@@ -0,0 +1,57 @@
++/* How strong each of the eight channels of a port comes out of two speakers, through the real mixer of cellAudio.c.
++ * No device, no thread. Linux / macOS, from the ps3recomp root:
++ *   clang -std=gnu17 -D_GNU_SOURCE -w -I include libs/audio/tests/test_audio_downmix.c -lSDL2 -lm -lpthread -ffunction-sections -Wl,--gc-sections -o t && ./t
++ */
++#include "../cellAudio.c"
++#undef NDEBUG
++#include <assert.h>
++#include <math.h>
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_coh_notify_write_ppu(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++
++static void f32(u32 ea, float v) { u32 b; memcpy(&b, &v, 4); vm_write32(ea, b); }
++static u32 open_port(u64 attr, float level)
++{
++    vm_write64(0x100, 8); vm_write64(0x108, 8); vm_write64(0x110, attr); f32(0x118, level);
++    assert(cellAudioPortOpen((void*)0x100, (void*)0x200) == CELL_OK);
++    const u32 p = vm_read32(0x200);
++    assert(cellAudioPortStart(p) == CELL_OK);
++    return p;
++}
++/* One block with v on channel c of port p, mixed. */
++static void block(u32 p, int c, float v)
++{
++    const u32 at = (u32)s_ports[p].port_addr + (u32)(s_ports[p].read_index % 8) * 256 * 8 * 4;
++    for (u32 i = 0; i < 256; i++) f32(at + (i * 8 + (u32)c) * 4, v);
++    audio_mix_one_block();
++}
++#define NEAR(a, b) (fabsf((a) - (b)) < 1e-4f)
++
++int main(void)
++{
++    vm_base = mmap(NULL, 0x100000000ULL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
++    assert(vm_base != MAP_FAILED);
++    mutex_init(&s_audio_mutex);
++    s_audio_initialized = 1;
++
++    /* left, right, centre, bass, and the two pairs around the listener */
++    const float g = 0.707f, want[8][2] = { {1, 0}, {0, 1}, {g, g}, {0.5f, 0.5f}, {g, 0}, {0, g}, {g, 0}, {0, g} };
++    const u32 p = open_port(0, 1.0f);
++    assert(cellAudioSetPortLevel(p, 1.0f) == CELL_OK);
++    for (int c = 0; c < 8; c++) {
++        block(p, c, 0.5f);
++        for (int s = 0; s < 512; s++) assert(NEAR(s_mix_buffer[s], 0.5f * want[c][s & 1]));
++    }
++    printf("test_audio_downmix: ok\n");
++    return 0;
++}
 diff --git a/libs/audio/tests/test_audio_hold.c b/libs/audio/tests/test_audio_hold.c
 new file mode 100644
 index 0000000..147fd0d
